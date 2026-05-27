@@ -12,6 +12,7 @@ Output:
 """
 
 import argparse
+import contextlib
 import json
 from pathlib import Path
 
@@ -88,23 +89,38 @@ def main() -> None:
         image_path.stem + "_out.json"
     )
 
-    print(f"[load] device={'cuda' if torch.cuda.is_available() else 'cpu'}")
+    use_cuda = torch.cuda.is_available()
+    print(f"[load] device={'cuda' if use_cuda else 'cpu'}")
     model = build_sam3_image_model()
     processor = Sam3Processor(model)
 
     image = Image.open(image_path).convert("RGB")
     print(f"[load] image: {image_path} {image.size}")
 
-    state = processor.set_image(image)
-    output = processor.set_text_prompt(state=state, prompt=args.prompt)
+    # SAM 3 ships bf16 checkpoint weights, so inference must run under a bf16
+    # autocast context (see examples/sam3_image_predictor_example.ipynb), else
+    # ViT MLP linears hit "mat1 and mat2 must have the same dtype".
+    autocast_ctx = (
+        torch.autocast("cuda", dtype=torch.bfloat16)
+        if use_cuda
+        else contextlib.nullcontext()
+    )
+    with autocast_ctx:
+        state = processor.set_image(image)
+        output = processor.set_text_prompt(state=state, prompt=args.prompt)
 
     masks = output["masks"]
     boxes = output["boxes"]
     scores = output["scores"]
 
-    masks_np = masks.detach().cpu().numpy() if hasattr(masks, "detach") else np.asarray(masks)
-    boxes_np = boxes.detach().cpu().numpy() if hasattr(boxes, "detach") else np.asarray(boxes)
-    scores_np = scores.detach().cpu().numpy() if hasattr(scores, "detach") else np.asarray(scores)
+    # .float() first: numpy has no BFloat16 dtype, and autocast leaves outputs
+    # in bf16.
+    def to_np(t):
+        return t.detach().float().cpu().numpy() if hasattr(t, "detach") else np.asarray(t)
+
+    masks_np = to_np(masks)
+    boxes_np = to_np(boxes)
+    scores_np = to_np(scores)
 
     if args.threshold is not None:
         keep = scores_np >= args.threshold
